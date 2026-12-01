@@ -79,16 +79,18 @@ With UNFS4_FEATURE_DIRECT_READ (and USMB2_FEATURE_DIRECT_READ for the link
 layer) one READ asks for all of it, and the receive callback takes the
 reply segment by segment: the record mark and headers, 64 bytes, go to
 buf, the data straight to the caller's buffer, by DMA from the network
-adapter for the segments that line up. The first window is cut so that
-the server's second segment ends where they do; Linux cuts segments at
-the window's edge. It is the same as usmb2's USMB2_FEATURE_DIRECT_READ;
-see usmb2's README. No buffer holds a whole reply, so
-UNFS4_FEATURE_REASSEMBLY is not needed.
+adapter for the segments that line up. A READ asks for 2 bytes before
+the data too, which are dropped, so that in full segments the data is
+2 bytes off a word boundary in the caller's buffer as in the frame. It
+is the same as usmb2's USMB2_FEATURE_DIRECT_READ; see usmb2's README.
+No buffer holds a whole reply, so UNFS4_FEATURE_REASSEMBLY is not
+needed.
 
 On a fat PS2 over 100 Mbit, with Scarface from the Linux kernel's NFS
-server (Fedora 44), a 16 kbyte read takes 3.0 ms (5.4 MB/s while
+server (Fedora 44), a 16 kbyte read takes 2.9 ms (5.6 MB/s while
 reading), against eight 2 kbyte READs before; 9.9 of its 11.9 segments go
-by DMA. That is the time of a read as Neutrino issues it, not the most
+by DMA (the first has the headers, the last ends with the XDR padding,
+which must not go past the caller's buffer). That is the time of a read as Neutrino issues it, not the most
 unfs4 can read: bigger reads, or reads back to back, would go faster,
 which was not measured. It is more than the DVD drive's full speed (2.2
 to 5.4 MB/s), which Neutrino holds the game to anyway. Neutrino's

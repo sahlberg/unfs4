@@ -527,17 +527,19 @@ static uint32_t rpc_status(struct unfs4_context *unfs4)
 #define RD_HDR 64
 static struct {
         uint8_t *hdr, *dst;
-        uint32_t count, xid, pos, end;
+        uint32_t count, xid, pos, end, skip;
         int ok;
 } rd;
 
 /*
- * Whether the server cuts a segment short at the window's edge, and gets the
- * first window that lines up the rest for the DMA. Linux does, Windows does
- * not. A reply long enough to cut with no segment lined up ends it for the
- * connection.
+ * How many bytes before the data a READ for dst asks for, for the data to
+ * line up with the frames for the DMA, as usmb2's READ_SKIP(): the payload
+ * starts 2 bytes off a word boundary in a frame, the server sends full
+ * segments from the start of the reply, and RD_HDR is a multiple of 4, so
+ * byte k of the data is 2 + skip + k bytes off one in its frame and dst + k
+ * in the caller's buffer. 2 for a word aligned buffer.
  */
-static int cut = 1;
+#define READ_SKIP(dst) (((uintptr_t)(dst) - 2 - RD_HDR) & 3)
 
 /*
  * In the frame the payload is 2 bytes off a word boundary, the caller's
@@ -579,7 +581,12 @@ static int read_sink(const uint8_t *p, int len)
                                 c = RD_HDR - rd.pos;
                         }
                         memcpy(&rd.hdr[rd.pos], p, c);
-                } else if (p && rd.ok && (i = rd.pos - RD_HDR) < rd.count) {
+                } else if (rd.pos < RD_HDR + rd.skip) {
+                        /* The bytes we asked for before the data: dropped */
+                        if (rd.pos + c > RD_HDR + rd.skip) {
+                                c = RD_HDR + rd.skip - rd.pos;
+                        }
+                } else if (p && rd.ok && (i = rd.pos - RD_HDR - rd.skip) < rd.count) {
                         copy_words(&rd.dst[i], p, c < rd.count - i ? c : rd.count - i);
                 }
                 rd.pos += c;
@@ -616,26 +623,22 @@ static int read_sink(const uint8_t *p, int len)
 /* Where the next len bytes of the reply go, if all of them go to the caller */
 static uint8_t *read_dst(int len)
 {
-        uint32_t i = rd.pos - RD_HDR;
+        uint32_t i = rd.pos - RD_HDR - rd.skip;
 
-        if (!rd.ok || rd.pos < RD_HDR || rd.pos + len > rd.end || i + len > rd.count) {
+        if (!rd.ok || rd.pos < RD_HDR + rd.skip || rd.pos + len > rd.end || i + len > rd.count) {
                 return NULL;
         }
         return &rd.dst[i];
 }
 
-/* The READ in buf, which ends at p: its data to dst, as unfs4_rpc() does */
+/*
+ * The READ in buf, which ends at p and asks for rd.skip bytes before the
+ * data: its data to dst, as unfs4_rpc() does
+ */
 static uint32_t rpc_read(struct unfs4_context *unfs4, uint8_t *p, uint8_t *dst, int count)
 {
-        int mss = unfs4_tcp->ip.pkt_size - 40;
-        /*
-         * The first window ends where the data that follows is 2 bytes off a
-         * word boundary, as it is in the frames, and leaves room for two
-         * full segments but for those 2 bytes or so, for the server to cut
-         * the second one at its edge (see usmb2.c and z80/ps2smap.c).
-         */
-        int window = cut ? 2 * mss - 4 + ((RD_HDR + 2 - (uintptr_t)dst) & 3) : STREAM_WINDOW;
-        int direct;
+        uint8_t *b = unfs4->buf;
+        uint32_t n;
 
         rpc_send(unfs4, p, NULL, 0);
         rd.hdr = unfs4->buf;
@@ -643,29 +646,30 @@ static uint32_t rpc_read(struct unfs4_context *unfs4, uint8_t *p, uint8_t *dst, 
         rd.count = count;
         rd.xid = unfs4->xid;
         rd.pos = rd.end = rd.ok = 0;
-        ps2smap_stream_start(unfs4_tcp, read_sink, read_dst, window);
+        ps2smap_stream_start(unfs4_tcp, read_sink, read_dst, STREAM_WINDOW);
 #ifdef USMB2_STATS
         usmb2_stats.first = usmb2_stats.done = 0;
 #endif
-        tcp_send(unfs4_tcp, send_pos, NULL, window);
+        tcp_send(unfs4_tcp, send_pos, NULL, STREAM_WINDOW);
         send_pos = 0;
 #ifdef USMB2_STATS
         usmb2_stats.sent = usmb2_now();
 #endif
-        direct = ps2smap_stream_wait();
+        n = ps2smap_stream_wait();
 #ifdef USMB2_STATS
         usmb2_stats.wake = usmb2_now();
 #endif
-        if (direct < 0) {
+        if (n) {
                 unfs4->status = UNFS4_ERR_CONN;
                 return -1;
         }
-        if (direct == 0 && rd.ok && rd.end > 3U * mss) {
-                cut = 0;
-        }
         unfs4->len = rd.end < RD_HDR ? rd.end : RD_HDR;
-        /* The data and its padding, the most unfs4_prw() takes */
-        unfs4->inlen = rd.ok ? rd.end - RD_HDR : 0;
+        /* The data and its padding, the most unfs4_prw() takes, less skip */
+        unfs4->inlen = rd.ok && rd.end >= RD_HDR + rd.skip ? rd.end - RD_HDR - rd.skip : 0;
+        if (unfs4->len == RD_HDR) {
+                n = get32(&b[RD_HDR - 4]);
+                put32(&b[RD_HDR - 4], n > rd.skip ? n - rd.skip : 0);
+        }
         return rpc_status(unfs4);
 }
 #endif /* UNFS4_FEATURE_DIRECT_READ */
@@ -945,8 +949,22 @@ struct unfs4_dirent *unfs4_readdir(struct unfs4_context *unfs4, struct unfs4_dir
 int32_t unfs4_prw(struct unfs4_context *unfs4, int op, uint8_t *fh, uint8_t *rbuf, uint8_t *wbuf, int count, uint64_t offset)
 {
         uint8_t *p = put_fh(unfs4, unfs4_cmd_hdr(unfs4), fh);
-        uint32_t n;
+        uint32_t n, skip = 0;
 
+#ifdef UNFS4_FEATURE_DIRECT_READ
+        /*
+         * A READ asks for skip bytes before the data too, which lines the
+         * data up for the DMA (see READ_SKIP()). Not at the start of the file.
+         */
+        if (op == OP_READ) {
+                skip = READ_SKIP(rbuf);
+                if (offset < skip) {
+                        skip = 0;
+                }
+        }
+        rd.skip = skip;
+        offset -= skip;
+#endif
         /* READ or WRITE: the anonymous stateid, all zero, then offset */
         p = put_op(unfs4, p, op) + 16;
         p = put32(p, offset >> 32);
@@ -957,7 +975,7 @@ int32_t unfs4_prw(struct unfs4_context *unfs4, int op, uint8_t *fh, uint8_t *rbu
                 p += 4;
         }
         /* count, then the data of a WRITE */
-        p = put32(p, count);
+        p = put32(p, count + skip);
 #ifdef UNFS4_FEATURE_DIRECT_READ
         if (op == OP_READ ? rpc_read(unfs4, p, rbuf, count) :
 #else

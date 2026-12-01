@@ -68,3 +68,29 @@ shows the code size of the client with no features and with all of them.
 Licence
 -------
 BSD 2-Clause, see LICENSE.
+
+Streaming PS2 games
+-------------------
+Neutrino (https://github.com/ps2max32/neutrino) plays DVD images from an
+NFS export with unfs4 on usmb2's tiny TCP/IP stack and z80/ps2smap.c. Its
+nfs_fhi.irx serves the game's reads, 16 kbyte (8 DVD sectors) at a time.
+
+With UNFS4_FEATURE_DIRECT_READ (and USMB2_FEATURE_DIRECT_READ for the link
+layer) one READ asks for all of it, and the receive callback takes the
+reply segment by segment: the record mark and headers, 64 bytes, go to
+buf, the data straight to the caller's buffer, by DMA from the network
+adapter for the segments that line up. The first window is cut so that
+the server's second segment ends where they do; Linux cuts segments at
+the window's edge. It is the same as usmb2's USMB2_FEATURE_DIRECT_READ;
+see usmb2's README. No buffer holds a whole reply, so
+UNFS4_FEATURE_REASSEMBLY is not needed.
+
+On a fat PS2 over 100 Mbit, with Scarface from the Linux kernel's NFS
+server (Fedora 44), a 16 kbyte read takes 3.0 ms (5.4 MB/s while
+reading), against eight 2 kbyte READs before; 9.9 of its 11.9 segments go
+by DMA. That is the time of a read as Neutrino issues it, not the most
+unfs4 can read: bigger reads, or reads back to back, would go faster,
+which was not measured. It is more than the DVD drive's full speed (2.2
+to 5.4 MB/s), which Neutrino holds the game to anyway. Neutrino's
+nfs_fhi.irx takes 19 kbyte of IOP memory, 2.4 kbyte less than with
+2 kbyte READs and the reassembly buffer.

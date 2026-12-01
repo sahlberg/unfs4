@@ -65,6 +65,11 @@
  * UNFS4_FEATURE_REASSEMBLY : With UNFS4_FEATURE_TINY_TCP, collects replies
  *                          that take several TCP segments, up to
  *                          UNFS4_REASSEMBLY_SIZE bytes (a 2 kbyte READ).
+ * UNFS4_FEATURE_DIRECT_READ : With UNFS4_FEATURE_TINY_TCP on the PS2 IOP
+ *                          (usmb2's z80/ps2smap.c, built with
+ *                          USMB2_FEATURE_DIRECT_READ), READs of any size go
+ *                          in one request, and the data straight to the
+ *                          caller's buffer from the receive callback.
  */
 #if defined(UNFS4_FEATURE_CREATE) && !defined(UNFS4_FEATURE_WRITE)
 #define UNFS4_FEATURE_WRITE

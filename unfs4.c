@@ -61,6 +61,9 @@
 #include "ip.h"
 #include "tcp.h"
 #endif
+#ifdef UNFS4_FEATURE_DIRECT_READ
+#include "slip.h"
+#endif
 
 /* RFC 7530 operations */
 #define OP_CLOSE                 4
@@ -480,6 +483,193 @@ static int get_fh(struct unfs4_context *unfs4, const uint8_t *fh, uint8_t *dst)
         return 0;
 }
 
+/* Writes the request in buf, which ends at p, and outdata to the socket */
+static void rpc_send(struct unfs4_context *unfs4, uint8_t *p,
+                     const uint8_t *outdata, int outdatacount)
+{
+        static const uint8_t zero[4];
+        uint8_t *b = unfs4->buf;
+        int len = p - b, pad = -outdatacount & 3;
+
+        /* Record mark: the last and only fragment */
+        put32(b, 0x80000000 | (len - 4 + outdatacount + pad));
+        put32(&b[4], ++unfs4->xid);
+        put32(&b[72], unfs4->nops);
+
+        write_to_socket(unfs4, b, len);
+        write_to_socket(unfs4, outdata, outdatacount);
+        write_to_socket(unfs4, zero, pad);
+}
+
+/* Reply status, accept status and the COMPOUND status of the reply in buf */
+static uint32_t rpc_status(struct unfs4_context *unfs4)
+{
+        uint8_t *b = unfs4->buf;
+
+        /* Up to the COMPOUND status, or the request is still there */
+        if (unfs4->len < R_STATUS + 4) {
+                unfs4->status = NFS4ERR_SERVERFAULT;
+                return -1;
+        }
+        unfs4->status = (get32(&b[12]) | get32(&b[24])) ? NFS4ERR_SERVERFAULT : get32(&b[R_STATUS]);
+        return get32(&b[12]) | get32(&b[24]) | get32(&b[R_STATUS]);
+}
+
+#ifdef UNFS4_FEATURE_DIRECT_READ
+/*
+ * The reply to a READ, of any size, goes from the receive callback straight
+ * to where it belongs: the record mark and the headers up to the data, the
+ * 64 bytes unfs4_rpc() would put in buf, to buf, and the data to the
+ * caller's buffer. No buffer for the whole reply, and one round trip for
+ * all of it. Replies to other requests pass through. See usmb2's
+ * USMB2_FEATURE_DIRECT_READ, which this follows, and z80/ps2smap.c.
+ */
+#define RD_HDR 64
+static struct {
+        uint8_t *hdr, *dst;
+        uint32_t count, xid, pos, end;
+        int ok;
+} rd;
+
+/*
+ * Whether the server cuts a segment short at the window's edge, and gets the
+ * first window that lines up the rest for the DMA. Linux does, Windows does
+ * not. A reply long enough to cut with no segment lined up ends it for the
+ * connection.
+ */
+static int cut = 1;
+
+/*
+ * In the frame the payload is 2 bytes off a word boundary, the caller's
+ * buffer is not, and memcpy() copies a byte at a time then. This copies
+ * words, loaded with lwl/lwr from wherever they are.
+ */
+struct unaligned32 {
+        uint32_t v;
+} __attribute__((packed));
+
+static void copy_words(uint8_t *d, const uint8_t *s, uint32_t n)
+{
+        for (; n && ((uintptr_t)d & 3); n--) {
+                *d++ = *s++;
+        }
+        for (; n >= 16; n -= 16, d += 16, s += 16) {
+                ((uint32_t *)d)[0] = ((const struct unaligned32 *)s)[0].v;
+                ((uint32_t *)d)[1] = ((const struct unaligned32 *)s)[1].v;
+                ((uint32_t *)d)[2] = ((const struct unaligned32 *)s)[2].v;
+                ((uint32_t *)d)[3] = ((const struct unaligned32 *)s)[3].v;
+        }
+        for (; n; n--) {
+                *d++ = *s++;
+        }
+}
+
+static int read_sink(const uint8_t *p, int len)
+{
+        uint32_t c, i, rm;
+
+        while (len) {
+                /* Up to the end of the record mark, then of the record */
+                c = (rd.pos < 4 ? 4 : rd.end) - rd.pos;
+                if (c > (uint32_t)len) {
+                        c = len;
+                }
+                if (rd.pos < RD_HDR) {
+                        if (rd.pos + c > RD_HDR) {
+                                c = RD_HDR - rd.pos;
+                        }
+                        memcpy(&rd.hdr[rd.pos], p, c);
+                } else if (p && rd.ok && (i = rd.pos - RD_HDR) < rd.count) {
+                        copy_words(&rd.dst[i], p, c < rd.count - i ? c : rd.count - i);
+                }
+                rd.pos += c;
+                p += c;
+                len -= c;
+                if (rd.pos == 4) {
+                        /* One fragment, the last, as all our replies */
+                        rm = get32(rd.hdr);
+                        if (!(rm & 0x80000000) || (rm & 0x7fffffff) < 4) {
+                                return -1;
+                        }
+                        rd.end = 4 + (rm & 0x7fffffff);
+                }
+                if (rd.pos == RD_HDR) {
+                        /*
+                         * Ours, accepted with an AUTH_NONE verifier of
+                         * length 0, every operation successful, and the
+                         * data of the READ next
+                         */
+                        rd.ok = get32(&rd.hdr[4]) == rd.xid && !get32(&rd.hdr[12]) &&
+                                !get32(&rd.hdr[20]) && !get32(&rd.hdr[24]) &&
+                                !get32(&rd.hdr[R_STATUS]) && get32(&rd.hdr[R_RES + 8]) == OP_READ;
+                }
+                if (rd.pos == rd.end) {
+                        if (get32(&rd.hdr[4]) == rd.xid) {
+                                return 1;
+                        }
+                        rd.pos = rd.end = rd.ok = 0;
+                }
+        }
+        return 0;
+}
+
+/* Where the next len bytes of the reply go, if all of them go to the caller */
+static uint8_t *read_dst(int len)
+{
+        uint32_t i = rd.pos - RD_HDR;
+
+        if (!rd.ok || rd.pos < RD_HDR || rd.pos + len > rd.end || i + len > rd.count) {
+                return NULL;
+        }
+        return &rd.dst[i];
+}
+
+/* The READ in buf, which ends at p: its data to dst, as unfs4_rpc() does */
+static uint32_t rpc_read(struct unfs4_context *unfs4, uint8_t *p, uint8_t *dst, int count)
+{
+        int mss = unfs4_tcp->ip.pkt_size - 40;
+        /*
+         * The first window ends where the data that follows is 2 bytes off a
+         * word boundary, as it is in the frames, and leaves room for two
+         * full segments but for those 2 bytes or so, for the server to cut
+         * the second one at its edge (see usmb2.c and z80/ps2smap.c).
+         */
+        int window = cut ? 2 * mss - 4 + ((RD_HDR + 2 - (uintptr_t)dst) & 3) : STREAM_WINDOW;
+        int direct;
+
+        rpc_send(unfs4, p, NULL, 0);
+        rd.hdr = unfs4->buf;
+        rd.dst = dst;
+        rd.count = count;
+        rd.xid = unfs4->xid;
+        rd.pos = rd.end = rd.ok = 0;
+        ps2smap_stream_start(unfs4_tcp, read_sink, read_dst, window);
+#ifdef USMB2_STATS
+        usmb2_stats.first = usmb2_stats.done = 0;
+#endif
+        tcp_send(unfs4_tcp, send_pos, NULL, window);
+        send_pos = 0;
+#ifdef USMB2_STATS
+        usmb2_stats.sent = usmb2_now();
+#endif
+        direct = ps2smap_stream_wait();
+#ifdef USMB2_STATS
+        usmb2_stats.wake = usmb2_now();
+#endif
+        if (direct < 0) {
+                unfs4->status = UNFS4_ERR_CONN;
+                return -1;
+        }
+        if (direct == 0 && rd.ok && rd.end > 3U * mss) {
+                cut = 0;
+        }
+        unfs4->len = rd.end < RD_HDR ? rd.end : RD_HDR;
+        /* The data and its padding, the most unfs4_prw() takes */
+        unfs4->inlen = rd.ok ? rd.end - RD_HDR : 0;
+        return rpc_status(unfs4);
+}
+#endif /* UNFS4_FEATURE_DIRECT_READ */
+
 /* Sends the request in buf, which ends at p, and outdata, and reads the
  * reply. Without indata all of it goes to buf. With indata 64 bytes of it
  * go to buf, that is up to the data of a READ or the entries of a READDIR,
@@ -490,19 +680,11 @@ static uint32_t unfs4_rpc(struct unfs4_context *unfs4, uint8_t *p,
                           const uint8_t *outdata, int outdatacount,
                           uint8_t *indata, int indatacount)
 {
-        static const uint8_t zero[4];
         uint8_t *b = unfs4->buf;
-        int len = p - b, pad = -outdatacount & 3;
+        int len;
         uint32_t left;
 
-        /* Record mark: the last and only fragment */
-        put32(b, 0x80000000 | (len - 4 + outdatacount + pad));
-        put32(&b[4], ++unfs4->xid);
-        put32(&b[72], unfs4->nops);
-
-        write_to_socket(unfs4, b, len);
-        write_to_socket(unfs4, outdata, outdatacount);
-        write_to_socket(unfs4, zero, pad);
+        rpc_send(unfs4, p, outdata, outdatacount);
 
 #ifdef UNFS4_FEATURE_TINY_TCP
         send_rqst_to_socket();
@@ -540,14 +722,7 @@ static uint32_t unfs4_rpc(struct unfs4_context *unfs4, uint8_t *p,
                 return -1;
         }
 #endif
-        /* Up to the COMPOUND status, or the request is still there */
-        if (unfs4->len < R_STATUS + 4) {
-                unfs4->status = NFS4ERR_SERVERFAULT;
-                return -1;
-        }
-        /* reply status, accept status and the COMPOUND status */
-        unfs4->status = (get32(&b[12]) | get32(&b[24])) ? NFS4ERR_SERVERFAULT : get32(&b[R_STATUS]);
-        return get32(&b[12]) | get32(&b[24]) | get32(&b[R_STATUS]);
+        return rpc_status(unfs4);
 }
 
 /* Looks up path and copies its filehandle to fh */
@@ -783,7 +958,12 @@ int32_t unfs4_prw(struct unfs4_context *unfs4, int op, uint8_t *fh, uint8_t *rbu
         }
         /* count, then the data of a WRITE */
         p = put32(p, count);
-        if (unfs4_rpc(unfs4, p,
+#ifdef UNFS4_FEATURE_DIRECT_READ
+        if (op == OP_READ ? rpc_read(unfs4, p, rbuf, count) :
+#else
+        if (
+#endif
+            unfs4_rpc(unfs4, p,
                       wbuf, (op == OP_WRITE) ? count : 0,
                       rbuf, (op == OP_READ) ? count : 0)) {
                 return -1;

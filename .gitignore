@@ -1,3 +1,9 @@
 *.o
 unfs4-test
 unfs4-cat-host
+# Makefile.freedos
+*.obj
+*.err
+freedos/nfs.exe
+freedos/nfs.map
+freedos/mtcpinc/

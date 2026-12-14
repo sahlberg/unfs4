@@ -96,3 +96,82 @@ which was not measured. It is more than the DVD drive's full speed (2.2
 to 5.4 MB/s), which Neutrino holds the game to anyway. Neutrino's
 nfs_fhi.irx takes 19 kbyte of IOP memory, 2.4 kbyte less than with
 2 kbyte READs and the reassembly buffer.
+
+FreeDOS
+-------
+freedos/ has NFS.EXE, an NFSv4.0 client for FreeDOS 1.4 (or any DOS 4 or
+later). It is a network redirector on INT 2Fh, as XFS and EtherDFS are,
+on unfs4 and mTCP's TCP/IP stack over a packet driver, and it mounts an
+export as a drive letter. It stays resident in 43 kbyte with one drive,
+and 2.9 kbyte more for each other drive it has buffers for, up to 4.
+
+Building it needs Open Watcom v2 and mTCP's source (tested with the
+2024-10-20 version, http://www.brutman.com/mTCP/). On a Linux host:
+
+  . /path/to/watcom/owenv.sh
+  make -f Makefile.freedos MTCP_ROOT=/path/to/mTCP
+
+builds freedos/nfs.exe. NFS.EXE includes mTCP, which is GPLv3, so the
+NFS.EXE built is GPLv3 too; the sources here stay BSD.
+
+NFS.EXE reads the mTCP configuration file, the one MTCPCFG names, for the
+network and for its own settings, all of them NFS_ something:
+
+  PACKETINT 0x60
+  IPADDR 192.168.1.20
+  NETMASK 255.255.255.0
+  GATEWAY 192.168.1.1
+  NFS_UID 1000
+  NFS_GID 1000
+  NFS_MOUNT N: 192.168.1.10:/export
+  NFS_MOUNT O: 192.168.1.10:/home/user/dos
+  NFS_DRIVES 3
+
+* PACKETINT and IPADDR are needed. mTCP's DHCP.EXE writes IPADDR, NETMASK
+  and GATEWAY to the file, if you use that.
+* MTU is read, but NFS.EXE sends no packet bigger than 576 bytes, which
+  keeps its buffers small (NFS_MTU in Makefile.freedos).
+* NFS_UID and NFS_GID are the AUTH_SYS uid and gid for every mount, 0 if
+  not set.
+* NFS_MOUNT mounts a drive at NFS INSTALL: the drive, then the server
+  and the path, an export or a directory in one. The server is given by
+  its IP address; there is no DNS.
+* NFS_DRIVES has buffers kept for that many drives, so that NFS MOUNT can
+  add drives later. It is the number of NFS_MOUNT lines if that is more,
+  and at least 1.
+
+Then, after the packet driver:
+
+  set MTCPCFG=C:\NET\MTCP.CFG
+  NFS INSTALL
+  NFS MOUNT d: server:/export [/UID:n] [/GID:n]
+  NFS UMOUNT d: | /ALL
+  NFS STATUS
+  NFS UNINSTALL
+
+NFS INSTALL goes resident and mounts the NFS_MOUNT lines. The other
+commands call the resident copy. NFS STATUS shows the mounts and the
+memory and stack the resident copy uses. NFS UNINSTALL frees it all, if
+no program hooked INT 2Fh or INT 1Ch after it.
+
+A drive must be one that LASTDRIVE in FDCONFIG.SYS allows (FreeDOS 1.4
+sets LASTDRIVE=Z), and not one DOS already uses.
+
+What DOS sees on the drive:
+* 8.3 names. A name that fits 8.3 is itself, in upper case. Any other
+  gets a name made from it and a hash, "Long File Name.text" is
+  LONG~63E.TEX. A name finds its file whatever its case on the server,
+  and the files DOS creates are lower case there.
+* Names that start with a dot are hidden.
+* Times are UTC, as DOS has no time zone, and from 1980 to 2106.
+* Attributes are not kept: files are archive, and setting attributes
+  does nothing.
+* At most 20 open files and 8 directory searches at a time.
+
+The server needs NFSv4.0, and "insecure" on a Linux export: NFS.EXE uses
+ports above 1023 (see "Server requirements" above).
+
+Tested on FreeDOS 1.4 in QEMU (pcnet, with FreeDOS's PCNTPK packet
+driver) against Linux knfsd: DIR, TYPE, COPY both ways (100 kbyte and
+87 kbyte files, byte for byte), MD, REN, DEL, RD, NFS MOUNT of a
+directory in an export, NFS STATUS and NFS UNINSTALL.

@@ -1,0 +1,102 @@
+# NFS.EXE, the FreeDOS client, with Open Watcom v2 and mTCP on a Linux host:
+#
+#   . /path/to/watcom/owenv.sh                         # WATCOM, PATH, INCLUDE
+#   make -f Makefile.freedos MTCP_ROOT=/path/to/mTCP   # TCPINC/ and TCPLIB/
+#
+# The sources are in freedos/, and the build goes there too: freedos/nfs.exe.
+#
+# Compact model: near code, far data, as mTCP is built. mTCP is GPLv3, and
+# so is the NFS.EXE built with it.
+#
+# The layout, see freedos/nfs.h: code, data, the stack (which the resident
+# part keeps as its own), the arena of NFS_ARENA bytes for the network
+# buffers, then init.c, the commands and INSTALL, in a segment of its own
+# with its own stack, that INSTALL leaves behind with what it does not need
+# of the arena.
+
+MTCP_ROOT ?= ../mTCP
+D = freedos
+
+FEATURES = -DUNFS4_FEATURE_EXTERN_SOCKET -DUNFS4_FEATURE_RECONNECT \
+	   -DUNFS4_FEATURE_OPENDIR -DUNFS4_FEATURE_CREATE -DUNFS4_FEATURE_STAT \
+	   -DUNFS4_FEATURE_MKDIR -DUNFS4_FEATURE_UNLINK -DUNFS4_FEATURE_RENAME \
+	   -DUNFS4_FEATURE_TRUNCATE -DUNFS4_DIR_SIZE=512
+
+# The arena holds at most NFS_MAX_MOUNTS drives' buffers, see net.cpp
+NFS_ARENA = 36864
+NFS_MTU = 576
+NFS_RCVBUF = 1536
+# The resident part's: the most STATUS has seen used, over the whole test,
+# is 462. INSTALL's is TSTACK, and goes with its code.
+STACK = 1024
+TSTACK = 4096
+
+# No stack checks: we run on our own stack inside DOS. No .err files. -zm on
+# what stays resident, a segment for each function: the linker leaves out
+# the unused.
+CFLAGS = -q -fr -bt=dos -mc -0 -os -s -w4 -I$(WATCOM)/h -I. $(FEATURES) \
+	 -DNFS_ARENA=$(NFS_ARENA) -DNFS_MTU=$(NFS_MTU) -DNFS_RCVBUF=$(NFS_RCVBUF)
+
+# mTCP's own options, with mtcpnfs.cfg for its build options
+MTCP_FLAGS = -q -fr -bt=dos -mc -0 -oh -os -s -zm -zp2 -zpw -I$(WATCOM)/h \
+	     -I$(D)/mtcpinc -I. -DCFG_H='"mtcpnfs.cfg"' -DNOTRACE \
+	     -DNFS_MTU=$(NFS_MTU) -DNFS_RCVBUF=$(NFS_RCVBUF)
+MTCP_MODS = packet arp eth ip tcp tcpsockm timer
+MTCP_OBJS = $(MTCP_MODS:%=$(D)/%.obj) $(D)/ipasm.obj
+
+OBJS = $(D)/start.obj $(D)/nfs.obj $(D)/net.obj $(D)/unfs4.obj $(MTCP_OBJS) \
+       $(D)/init.obj $(D)/seg.obj
+HDRS = $(D)/nfs.h $(D)/dosstruc.h unfs4.h
+
+all: $(D)/nfs.exe
+
+# mTCP's sources include their headers in any case: give them every name
+$(D)/mtcpinc/.done: $(D)/mtcpnfs.cfg
+	mkdir -p $(D)/mtcpinc
+	for f in $(MTCP_ROOT)/TCPINC/*; do \
+		b=$$(basename $$f); l=$$(echo $$b | tr A-Z a-z); \
+		ln -sf $$(realpath $$f) $(D)/mtcpinc/$$l; done
+	ln -sf eth.h $(D)/mtcpinc/Eth.h
+	ln -sf timer.h $(D)/mtcpinc/Timer.h
+	ln -sf utils.h $(D)/mtcpinc/Utils.h
+	ln -sf tcpsockm.h $(D)/mtcpinc/tcpSockM.h
+	ln -sf global.cfg $(D)/mtcpinc/Global.Cfg
+	ln -sf $$(realpath $(D)/mtcpnfs.cfg) $(D)/mtcpinc/mtcpnfs.cfg
+	touch $@
+
+$(D)/nfs.obj: $(D)/nfs.c $(HDRS) Makefile.freedos
+	wcc $(CFLAGS) -zm -fo=$@ $<
+
+# In ITEXT, its strings too
+$(D)/init.obj: $(D)/init.c $(HDRS) Makefile.freedos
+	wcc $(CFLAGS) -nt=ITEXT -nc=ICODE -zc -fo=$@ $<
+
+$(D)/unfs4.obj: unfs4.c unfs4.h Makefile.freedos
+	wcc $(CFLAGS) -zm -fo=$@ $<
+
+$(D)/start.obj: $(D)/start.asm Makefile.freedos
+	wasm -q -0 -mc -dNFS_STACK=$(STACK) -dNFS_TSTACK=$(TSTACK) -fo=$@ $<
+
+$(D)/seg.obj: $(D)/seg.asm Makefile.freedos
+	wasm -q -0 -mc -dNFS_ARENA=$(NFS_ARENA) -fo=$@ $<
+
+$(D)/net.obj: $(D)/net.cpp $(HDRS) $(D)/mtcpinc/.done $(D)/mtcpnfs.cfg Makefile.freedos
+	wpp $(MTCP_FLAGS) $(FEATURES) -w4 -fo=$@ $<
+
+$(MTCP_MODS:%=$(D)/%.obj): $(D)/%.obj: $(D)/mtcpinc/.done $(D)/mtcpnfs.cfg
+	wpp $(MTCP_FLAGS) -fo=$@ $(MTCP_ROOT)/TCPLIB/$(shell echo $* | tr a-z A-Z).CPP
+
+$(D)/ipasm.obj: $(MTCP_ROOT)/TCPLIB/IPASM.ASM
+	wasm -q -0 -mc -fo=$@ $<
+
+$(D)/nfs.exe: $(OBJS)
+	wlink name $@ system dos option quiet option map=$(D)/nfs.map \
+		option eliminate file { $(OBJS) } \
+		order clname CODE segment BEGTEXT segment _TEXT clname FAR_CONST \
+		clname FAR_DATA clname BEGDATA clname DATA clname BSS \
+		clname STACK clname ARENA clname ICODE clname ISTACK clname IEND
+
+clean:
+	rm -rf $(D)/*.obj $(D)/*.err $(D)/nfs.exe $(D)/nfs.map $(D)/mtcpinc
+
+.PHONY: all clean

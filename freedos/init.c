@@ -820,7 +820,9 @@ int __far nfs_main(void)
         uint8_t mux;
         int i, rc;
 
-        /* The C startup gave back the memory past its stack, ours too */
+        /* DOS gave us all the memory it had: keep the image, up to the end
+         * of the install code's stack, and give the rest back
+         */
         r.ax = 0x4a00;
         r.es = _psp;
         r.bx = FP_SEG(image_end) - _psp + 1;

@@ -70,6 +70,13 @@
  *                          USMB2_FEATURE_DIRECT_READ), READs of any size go
  *                          in one request, and the data straight to the
  *                          caller's buffer from the receive callback.
+ * UNFS4_FEATURE_EXTERN_SOCKET : The platform provides the socket calls,
+ *                          unfs4_net_connect() and friends below, e.g. on
+ *                          a DOS TCP/IP stack without a sockets API.
+ * UNFS4_FEATURE_RECONNECT : A call after the connection failed connects
+ *                          again first, instead of failing. Servers close
+ *                          idle connections (Linux after 6 minutes).
+ *                          Not with UNFS4_FEATURE_TINY_TCP.
  */
 #if defined(UNFS4_FEATURE_CREATE) && !defined(UNFS4_FEATURE_WRITE)
 #define UNFS4_FEATURE_WRITE
@@ -120,6 +127,10 @@ struct unfs4_context {
         /* Names this client to the server when it creates a file: the
          * first xid then, so two clients never share a name */
         uint32_t id;
+#ifndef UNFS4_FEATURE_TINY_TCP
+        /* The server, in network byte order */
+        uint32_t ip;
+#endif
         /* The filehandle of the export as XDR opaque: length, then data */
         uint8_t root[4 + UNFS4_MAX_FH];
         uint8_t buf[UNFS4_SIZE];
@@ -158,6 +169,17 @@ struct unfs4_dir {
 extern struct tcp_context *unfs4_tcp;
 #endif
 
+#ifdef UNFS4_FEATURE_EXTERN_SOCKET
+/* Provided by the platform. connect returns a descriptor, or -1, for a TCP
+ * connection to ip (network byte order) and port. read and write work as
+ * read(2) and write(2) and fail on a descriptor below 0. close closes it.
+ */
+int unfs4_net_connect(uint32_t ip, uint16_t port);
+int unfs4_net_read(int fd, void *buf, int len);
+int unfs4_net_write(int fd, const void *buf, int len);
+void unfs4_net_close(int fd);
+#endif
+
 /* Connects to the server. ip is in network byte order. uid and gid are sent
  * as AUTH_SYS credentials with every request.
  *
@@ -180,6 +202,13 @@ int unfs4_mount(struct unfs4_context *unfs4, const char *path);
  */
 uint8_t *unfs4_open(struct unfs4_context *unfs4, const char *name, int mode);
 #define unfs4_close(u, fh) free(fh)
+
+/* As unfs4_open(), but copies the filehandle to fh, which holds
+ * 4 + UNFS4_MAX_FH bytes, instead of allocating it: for callers that must
+ * not allocate. Without O_CREAT it works for directories too, e.g. to fill
+ * in the fh of a struct unfs4_dir. Returns 0 or -1.
+ */
+int unfs4_open_fh(struct unfs4_context *unfs4, const char *name, int mode, uint8_t *fh);
 
 /* Returns the number of bytes read or written, 0 at end of file, or -1 */
 int32_t unfs4_prw(struct unfs4_context *unfs4, int op, uint8_t *fh, uint8_t *rbuf, uint8_t *wbuf, int count, uint64_t offset);

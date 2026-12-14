@@ -43,7 +43,9 @@
 #include "ps2iop-compat.h"
 #else
 
-#if !defined(Z80)
+#if defined(UNFS4_FEATURE_EXTERN_SOCKET)
+/* The platform's sockets, see unfs4.h and below */
+#elif !defined(Z80)
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #else
@@ -57,6 +59,11 @@
 #include <sys/types.h>
 
 #include "unfs4.h"
+#ifdef UNFS4_FEATURE_EXTERN_SOCKET
+#define read(fd, buf, len)      unfs4_net_read(fd, buf, len)
+#define write(fd, buf, len)     unfs4_net_write(fd, buf, len)
+#define close(fd)               unfs4_net_close(fd)
+#endif
 #ifdef UNFS4_FEATURE_TINY_TCP
 #include "ip.h"
 #include "tcp.h"
@@ -193,6 +200,8 @@ static void send_rqst_to_socket(void)
 #endif
 
 #ifndef UNFS4_FEATURE_TINY_TCP
+static int unfs4_connect(struct unfs4_context *unfs4);
+
 /* Closes the socket so that all further reads and writes fail at once */
 static int socket_failed(struct unfs4_context *unfs4)
 {
@@ -281,7 +290,8 @@ static uint8_t *put32(uint8_t *p, uint32_t v)
 
 static uint32_t get32(const uint8_t *p)
 {
-        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | (p[2] << 8) | p[3];
+        /* p[2] << 8 would be a negative int where int is 16 bits */
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
 static uint64_t get64(const uint8_t *p)
@@ -688,6 +698,13 @@ static uint32_t unfs4_rpc(struct unfs4_context *unfs4, uint8_t *p,
         int len;
         uint32_t left;
 
+#ifdef UNFS4_FEATURE_RECONNECT
+        /* The server, or its idle timeout, closed the last connection */
+        if (unfs4->fd < 0 && unfs4_connect(unfs4)) {
+                unfs4->status = UNFS4_ERR_CONN;
+                return -1;
+        }
+#endif
         rpc_send(unfs4, p, outdata, outdatacount);
 
 #ifdef UNFS4_FEATURE_TINY_TCP
@@ -850,25 +867,25 @@ static uint8_t *unfs4_create(struct unfs4_context *unfs4, const char *name, uint
 }
 #endif /* UNFS4_FEATURE_CREATE */
 
+int unfs4_open_fh(struct unfs4_context *unfs4, const char *name, int mode, uint8_t *fh)
+{
+#ifdef UNFS4_FEATURE_CREATE
+        if (mode & O_CREAT) {
+                return unfs4_create(unfs4, name, fh, mode) ? 0 : -1;
+        }
+#endif /* UNFS4_FEATURE_CREATE */
+        return unfs4_lookup(unfs4, name, fh);
+}
+
 uint8_t *unfs4_open(struct unfs4_context *unfs4, const char *name, int mode)
 {
         uint8_t *fh = malloc(4 + UNFS4_MAX_FH);
 
-        if (fh == NULL) {
-                return NULL;
+        if (fh && unfs4_open_fh(unfs4, name, mode, fh)) {
+                free(fh);
+                fh = NULL;
         }
-#ifdef UNFS4_FEATURE_CREATE
-        if (mode & O_CREAT) {
-                if (unfs4_create(unfs4, name, fh, mode)) {
-                        return fh;
-                }
-        } else
-#endif /* UNFS4_FEATURE_CREATE */
-        if (!unfs4_lookup(unfs4, name, fh)) {
-                return fh;
-        }
-        free(fh);
-        return NULL;
+        return fh;
 }
 
 #ifdef UNFS4_FEATURE_OPENDIR
@@ -1104,13 +1121,37 @@ int unfs4_truncate(struct unfs4_context *unfs4, uint8_t *fh, uint64_t size)
 }
 #endif /* UNFS4_FEATURE_TRUNCATE */
 
+#ifndef UNFS4_FEATURE_TINY_TCP
+/* Connects unfs4->fd to the server */
+static int unfs4_connect(struct unfs4_context *unfs4)
+{
+#ifdef UNFS4_FEATURE_EXTERN_SOCKET
+        unfs4->fd = unfs4_net_connect(unfs4->ip, 2049);
+        return unfs4->fd < 0 ? -1 : 0;
+#else
+        struct sockaddr_in sin;
+        int socksize = sizeof(struct sockaddr_in);
+
+        unfs4->fd = socket(AF_INET, SOCK_STREAM, 0);
+
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons(2049);
+        memcpy(&sin.sin_addr, &unfs4->ip, 4);
+#ifdef HAVE_SOCK_SIN_LEN
+        sin.sin_len = socksize;
+#endif
+        if (connect(unfs4->fd, (struct sockaddr *)&sin, socksize) != 0) {
+                return socket_failed(unfs4);
+        }
+        return 0;
+#endif
+}
+#endif
+
 struct unfs4_context *unfs4_init_context(uint32_t ip, uint32_t uid, uint32_t gid)
 {
         struct unfs4_context *unfs4;
-#ifndef UNFS4_FEATURE_TINY_TCP
-        struct sockaddr_in sin;
-        int socksize = sizeof(struct sockaddr_in);
-#endif
 
         unfs4 = calloc(1, sizeof(struct unfs4_context));
         if (unfs4 == NULL) {
@@ -1120,17 +1161,8 @@ struct unfs4_context *unfs4_init_context(uint32_t ip, uint32_t uid, uint32_t gid
         unfs4->gid = gid;
 
 #ifndef UNFS4_FEATURE_TINY_TCP
-        unfs4->fd = socket(AF_INET, SOCK_STREAM, 0);
-
-        memset(&sin, 0, sizeof(sin));
-        sin.sin_family = AF_INET;
-        sin.sin_port = htons(2049);
-        memcpy(&sin.sin_addr, &ip, 4);
-#ifdef HAVE_SOCK_SIN_LEN
-        sin.sin_len = socksize;
-#endif
-        if (connect(unfs4->fd, (struct sockaddr *)&sin, socksize) != 0) {
-                close(unfs4->fd);
+        unfs4->ip = ip;
+        if (unfs4_connect(unfs4)) {
                 free(unfs4);
                 return NULL;
         }

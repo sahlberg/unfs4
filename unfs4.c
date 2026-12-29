@@ -180,13 +180,13 @@ static int recv_reply_from_socket(uint32_t wanted_xid)
 
 static int send_pos = 0;
 
-static void send_rqst_to_socket(void)
+static void send_rqst_to_socket(int write_len)
 {
 #ifdef UNFS4_FEATURE_REASSEMBLY
         /* Open the window for the whole reply, which then comes at once */
         tcp_send(unfs4_tcp, send_pos, NULL, UNFS4_REASSEMBLY_SIZE);
 #else
-        tcp_send(unfs4_tcp, send_pos, NULL, 0);
+        tcp_send(unfs4_tcp, send_pos, NULL, write_len ? unfs4_tcp->ip.pkt_size - 44 : 0);
 #endif
         send_pos = 0;
 }
@@ -691,7 +691,7 @@ static uint32_t unfs4_rpc(struct unfs4_context *unfs4, uint8_t *p,
         rpc_send(unfs4, p, outdata, outdatacount);
 
 #ifdef UNFS4_FEATURE_TINY_TCP
-        send_rqst_to_socket();
+        send_rqst_to_socket(outdatacount);
         if (recv_reply_from_socket(unfs4->xid)) {
                 return -1;
         }
@@ -970,8 +970,7 @@ int32_t unfs4_prw(struct unfs4_context *unfs4, int op, uint8_t *fh, uint8_t *rbu
         p = put32(p, offset >> 32);
         p = put32(p, offset);
         if (op == OP_WRITE) {
-                /* FILE_SYNC4, so that we never need COMMIT */
-                p[3] = 2;
+                /* UNSTABLE4, so the server does not sync its disk on each WRITE */
                 p += 4;
         }
         /* count, then the data of a WRITE */

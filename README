@@ -20,7 +20,7 @@ How it stays stateless
 * A "file handle" is the NFS filehandle (XDR opaque, up to UNFS4_MAX_FH
   bytes). Opening a file is LOOKUP and GETFH; closing it is free().
 * READ and WRITE use the anonymous stateid, so there is no OPEN, no
-  SETCLIENTID and no lease to renew. WRITE is FILE_SYNC, so no COMMIT.
+  SETCLIENTID and no lease to renew. WRITE is UNSTABLE and there is no COMMIT.
 * Only creating a regular file needs an OPEN (UNFS4_FEATURE_CREATE):
   SETCLIENTID, then SETCLIENTID_CONFIRM + OPEN in one request, then
   GETFH + OPEN_CONFIRM + CLOSE. Nothing stays open afterwards.
